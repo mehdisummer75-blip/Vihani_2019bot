@@ -117,7 +117,7 @@ MODELS = {
 }
 
 
-BULK_MIN_QTY = 15
+BULK_MIN_QTY = 6
 
 
 def is_bulk(key):
@@ -1174,13 +1174,17 @@ def mark_payment(no):
 
 
 def latest_open_invoice(user_id):
-    """شمارهٔ آخرین فاکتور مشتری، فقط اگه نیمه‌تمام باشه؛ وگرنه None."""
+    """شمارهٔ آخرین فاکتور مشتری، فقط اگه نیمه‌تمام باشه؛ وگرنه None.
+    فاکتوری که بعد از رسیدن به صفحهٔ پرداخت به‌خاطر تموم شدن مهلت لغو شده هم نیمه‌تمام حساب می‌شه
+    (مشتری با «فعال کردن مجدد» می‌تونه ادامه‌اش بده)."""
     row = q_one(
-        "SELECT invoice_no, (" + OPEN_SQL + ") AS is_open FROM invoices"
+        "SELECT invoice_no, (" + OPEN_SQL + ") AS is_open,"
+        " (status = 'cancelled' AND reached_payment AND created_at > now() - interval '14 days') AS expired_open"
+        " FROM invoices"
         " WHERE user_id = %s ORDER BY created_at DESC, seq DESC LIMIT 1",
         (user_id,),
     )
-    return row["invoice_no"] if row and row["is_open"] else None
+    return row["invoice_no"] if row and (row["is_open"] or row["expired_open"]) else None
 
 
 def own_invoice(no, user_id, statuses=PAYABLE):
@@ -1759,7 +1763,7 @@ def models_menu(bulk=False):
 
 def qty_menu(key):
     bulk = is_bulk(key)
-    quick = (15, 30, 45) if bulk else (1, 2, 3)
+    quick = (6, 9, 12) if bulk else (1, 2, 3)
     rows = [
         [InlineKeyboardButton(text=f"{n} عدد", callback_data=f"qty:{key}:{n}")]
         for n in quick
@@ -1911,13 +1915,20 @@ async def club_left_notice(message, status):
 
 # ---------------------------------------------------------------- منو و خرید
 @dp.message(CommandStart())
-async def start(message: Message, state: FSMContext):
+async def start(message: Message, state: FSMContext, command: CommandObject = None):
     await state.clear()
     try:
         (await run_db(touch_user, message.from_user.id))
     except Exception:
         log.exception("touch_user failed")
     await sweep(message.bot, message.chat.id, message.message_id)
+    arg = ((command.args if command else "") or "").strip()
+    if re.fullmatch(r"inv_\d{6}", arg):  # از QR روی فاکتور
+        inv = await run_db(get_invoice, int(arg[4:]))
+        if inv is not None and inv["user_id"] == message.from_user.id and inv["status"] in ("paid", "reviewing"):
+            await message.answer(track_invoice_text(inv), reply_markup=track_invoice_kb(inv, False))
+            return
+        await message.answer("❌ این فاکتور مربوط به حساب تلگرام شما نیست.\nبرای پیگیری سفارش خودت از منوی «پیگیری سفارش» استفاده کن.")
     await message.answer(MAIN_TEXT, reply_markup=(await run_db(main_menu, message.from_user.id)))
 
 
@@ -2702,7 +2713,7 @@ async def custom_qty(call: CallbackQuery, state: FSMContext):
         "✏️ <b>تعداد دلخواه</b>\n"
         f"{LINE}\n"
         "تعداد سفارشت رو به صورت عدد برام بفرست.\n"
-        + (f"⚠️ حداقل {fa(BULK_MIN_QTY)} عدد\n📝 مثال: 60" if is_bulk(key) else "📝 مثال: 5"),
+        + (f"⚠️ حداقل {fa(BULK_MIN_QTY)} عدد\n📝 مثال: 20" if is_bulk(key) else "📝 مثال: 5"),
         kb,
     )
     await call.answer()
@@ -3210,6 +3221,186 @@ def _inv_prep(text, raqm):
     return get_display(arabic_reshaper.reshape(text))
 
 
+# ---------------------------------------------------------------- QR code (بدون کتابخونهٔ اضافه)
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "Vihani_2019Bot").lstrip("@")
+
+
+def _qr_matrix(text):
+    """QR با سطح تصحیح M، حالت بایت، نسخهٔ ۱ تا ۶. خروجی: ماتریس True/False."""
+    data = text.encode("utf-8")
+    # نسخه: (کل کدوردها، کدورد ECC در هر بلوک، تعداد بلوک، مراکز alignment)
+    vers = {1: (26, 10, 1, []), 2: (44, 16, 1, [6, 18]), 3: (70, 26, 1, [6, 22]), 4: (100, 18, 2, [6, 26]),
+            5: (134, 24, 2, [6, 30]), 6: (172, 16, 4, [6, 34])}
+    ver = next((v for v in sorted(vers) if len(data) <= vers[v][0] - vers[v][1] * vers[v][2] - 2), None)
+    if ver is None:
+        raise ValueError("QR text too long")
+    total, ecc_len, nblocks, align = vers[ver]
+    data_cw = total - ecc_len * nblocks
+    bits = [0, 1, 0, 0] + [(len(data) >> i) & 1 for i in range(7, -1, -1)]
+    for b in data:
+        bits += [(b >> i) & 1 for i in range(7, -1, -1)]
+    bits += [0] * min(4, data_cw * 8 - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    cw = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(cw) < data_cw:
+        cw.append(pad)
+        pad ^= 0xEC ^ 0x11
+
+    def mul(x, y):
+        z = 0
+        for i in range(7, -1, -1):
+            z = (z << 1) ^ ((z >> 7) * 0x11D)
+            z ^= ((y >> i) & 1) * x
+        return z
+
+    div = [0] * (ecc_len - 1) + [1]
+    root = 1
+    for _ in range(ecc_len):
+        for j in range(ecc_len):
+            div[j] = mul(div[j], root)
+            if j + 1 < ecc_len:
+                div[j] ^= div[j + 1]
+        root = mul(root, 2)
+
+    def rs(block):
+        res = [0] * ecc_len
+        for b in block:
+            f = b ^ res.pop(0)
+            res.append(0)
+            for i, c in enumerate(div):
+                res[i] ^= mul(c, f)
+        return res
+
+    per = data_cw // nblocks
+    blocks = [cw[i * per:(i + 1) * per] for i in range(nblocks)]
+    eccs = [rs(b) for b in blocks]
+    final = [blk[i] for i in range(per) for blk in blocks] + [e[i] for i in range(ecc_len) for e in eccs]
+    allbits = [(c >> i) & 1 for c in final for i in range(7, -1, -1)]
+
+    n = 17 + 4 * ver
+    mod = [[False] * n for _ in range(n)]
+    fn = [[False] * n for _ in range(n)]
+
+    def setf(x, y, dark):
+        if 0 <= x < n and 0 <= y < n:
+            mod[y][x] = dark
+            fn[y][x] = True
+
+    for i in range(n):
+        setf(6, i, i % 2 == 0)
+        setf(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (n - 4, 3), (3, n - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                setf(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    for i, cy in enumerate(align):
+        for j, cx in enumerate(align):
+            if (i == 0 and j == 0) or (i == 0 and j == len(align) - 1) or (i == len(align) - 1 and j == 0):
+                continue
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    setf(cx + dx, cy + dy, max(abs(dx), abs(dy)) != 1)
+    for i in range(15):  # جاهای فرمت (بعداً پر می‌شن)
+        for (x, y) in ((8, i if i < 6 else i + 1), (n - 1 - i, 8) if i < 8 else (8, n - 15 + i)):
+            fn[y][x] = True
+    for (x, y) in ((8, 7), (7, 8), (8, 8), (8, n - 8)):
+        fn[y][x] = True
+    mod[n - 8][8] = True
+
+    k = 0
+    right = n - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(n):
+            for j in range(2):
+                x = right - j
+                y = (n - 1 - vert) if ((right + 1) & 2) == 0 else vert
+                if not fn[y][x]:
+                    mod[y][x] = k < len(allbits) and allbits[k] == 1
+                    k += 1
+        right -= 2
+
+    conds = [
+        lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+        lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+        lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+        lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0,
+    ]
+
+    def with_mask(m):
+        g = [row[:] for row in mod]
+        for y in range(n):
+            for x in range(n):
+                if not fn[y][x] and conds[m](x, y):
+                    g[y][x] = not g[y][x]
+        d = m  # سطح M = 00
+        rem = d
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        fb = ((d << 10) | rem) ^ 0x5412
+
+        def bit(i):
+            return ((fb >> i) & 1) == 1
+
+        for i in range(6):
+            g[i][8] = bit(i)
+        g[7][8] = bit(6)
+        g[8][8] = bit(7)
+        g[8][7] = bit(8)
+        for i in range(9, 15):
+            g[8][14 - i] = bit(i)
+        for i in range(8):
+            g[8][n - 1 - i] = bit(i)
+        for i in range(8, 15):
+            g[n - 15 + i][8] = bit(i)
+        g[n - 8][8] = True
+        return g
+
+    def penalty(g):
+        p = 0
+        for rows in (g, [list(c) for c in zip(*g)]):
+            for row in rows:
+                run = 1
+                for i in range(1, n):
+                    if row[i] == row[i - 1]:
+                        run += 1
+                        if run == 5:
+                            p += 3
+                        elif run > 5:
+                            p += 1
+                    else:
+                        run = 1
+        for y in range(n - 1):
+            for x in range(n - 1):
+                if g[y][x] == g[y][x + 1] == g[y + 1][x] == g[y + 1][x + 1]:
+                    p += 3
+        pat1, pat2 = "10111010000", "00001011101"  # شبیه الگوی گوشه‌ها (finder) ← جریمه
+        for rows in (g, [list(c) for c in zip(*g)]):
+            for row in rows:
+                line = "".join("1" if v else "0" for v in row)
+                p += 40 * (line.count(pat1) + line.count(pat2))
+        return p
+
+    return min((with_mask(m) for m in range(8)), key=penalty)
+
+
+def _qr_image(text, module_px=5, quiet=2):
+    """تصویر PIL از QR (مربع سیاه/سفید) با حاشیهٔ سفید."""
+    from PIL import Image
+
+    g = _qr_matrix(text)
+    n = len(g)
+    small = Image.new("1", (n + 2 * quiet, n + 2 * quiet), 1)
+    px = small.load()
+    for y in range(n):
+        for x in range(n):
+            if g[y][x]:
+                px[x + quiet, y + quiet] = 0
+    return small.resize(((n + 2 * quiet) * module_px,) * 2, Image.NEAREST).convert("RGB")
+
+
 def build_invoice_png(inv, scale=1.0, print_mode=False):
     """فاکتور رو به‌صورت عکس PNG می‌سازه و بایت‌هاش رو برمی‌گردونه.
     print_mode: نسخهٔ کم‌مصرف برای چاپ (بدون رنگ سنگین)؛ scale: بزرگ‌کردن برای کیفیت چاپ."""
@@ -3305,6 +3496,16 @@ def build_invoice_png(inv, scale=1.0, print_mode=False):
     y += 46
     LINE([L, y, R, y], fill=LINE_C, width=2)
     y += 18
+    # QR پیگیری سفارش: سمت چپِ بخش مشخصات خریدار (اسکن → باز شدن همین سفارش توی ربات)
+    qr_w, qr_bottom = 0, y
+    try:
+        qr_img = _qr_image(f"https://t.me/{BOT_USERNAME}?start=inv_{inv['invoice_no']}", module_px=max(1, int(5 * S)), quiet=2)
+        qr_w = qr_img.width / S
+        img.paste(qr_img, (int(L * S), int(y * S)))
+        T((L + qr_w / 2, y + qr_img.height / S + 2), "اسکن برای پیگیری سفارش", 17, False, GRAY, "ma")
+        qr_bottom = y + qr_img.height / S + 32
+    except Exception:
+        log.exception("invoice QR failed")
     rows = [("نام و نام خانوادگی", inv.get("full_name")), ("شماره تماس", inv.get("phone"))]
     if bulk and inv.get("landline"):
         rows.append(("تلفن ثابت", inv.get("landline")))
@@ -3314,7 +3515,7 @@ def build_invoice_png(inv, scale=1.0, print_mode=False):
         T((R - 220, y - 2), val or "—", 24, False, INK)
         y += 44
     T((R, y), "آدرس", 22, False, GRAY)
-    for ln in wrap(inv.get("address") or "—", 24, R - 220 - L):
+    for ln in wrap(inv.get("address") or "—", 24, R - 220 - L - (qr_w + 16 if qr_w else 0)):
         T((R - 220, y - 2), ln, 24, False, INK)
         y += 40
     y += 4
@@ -3322,6 +3523,7 @@ def build_invoice_png(inv, scale=1.0, print_mode=False):
         T((R, y), label, 22, False, GRAY)
         T((R - 220, y - 2), val or "—", 24, False, INK)
         y += 44
+    y = max(y, qr_bottom)
     y += 18
 
     # ---- جدول سفارش
@@ -5939,6 +6141,11 @@ async def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     bot.session.middleware(TrackRequests())
     _bot_ref["bot"] = bot
+    try:
+        global BOT_USERNAME
+        BOT_USERNAME = (await bot.get_me()).username or BOT_USERNAME
+    except Exception:
+        log.exception("get_me failed")
     await setup_commands(bot)
     asyncio.create_task(staff_report_loop(bot))
     asyncio.create_task(expire_loop(bot))
